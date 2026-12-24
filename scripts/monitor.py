@@ -263,8 +263,9 @@ class Monitor:
         print("[MONITOR] Trying RCON connection...")
         if self.rcon.connect():
             self.rcon_ok = True
-            resp = self.rcon.command("op Hollenite")
-            print(f"[MONITOR] op Hollenite: {resp}")
+            for player in ("Hollenite", "HazelHere"):
+                resp = self.rcon.command(f"op {player}")
+                print(f"[MONITOR] op {player}: {resp}")
             return True
         return False
 
