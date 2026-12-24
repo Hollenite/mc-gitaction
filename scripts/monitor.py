@@ -31,6 +31,10 @@ MAX_RUNTIME   = 19800
 SAVE_INTERVAL = 3600
 CHECK_INTERVAL = 10
 CMD_PREFIX = "RCON::"
+MONITOR_PREFIX = "MONITOR::"
+DEFAULT_PREGEN_RADIUS = 2000
+DEFAULT_PREGEN_HOURS = 3.0
+MAX_PREGEN_HOURS = 5.0
 
 
 # ─── RCON Client ───────────────────────────────────────────
@@ -248,6 +252,10 @@ class Monitor:
         self.server_ready = False
         self.last_rcon_attempt = 0
         self.cmd_check_count = 0
+        self.pregen = False
+        self.pregen_until = None
+        self.pregen_radius = DEFAULT_PREGEN_RADIUS
+        self.pregen_complete = False
 
     def try_rcon(self):
         if self.rcon_ok:
@@ -323,6 +331,12 @@ class Monitor:
     def process_events(self):
         lines = self.log.read_new()
         events = self.log.parse(lines)
+
+        if self.pregen:
+            for line in lines:
+                if re.search(r"Task finished for", line, re.I):
+                    self.pregen_complete = True
+                    print("[PREGEN] Chunky reported task finished.")
 
         for etype, d1, d2 in events:
             if etype == "ready":
@@ -409,7 +423,7 @@ class Monitor:
             print(f"[CMD] Polling Discord... (check #{self.cmd_check_count}, RCON: {'OK' if self.rcon_ok else 'DOWN'})")
 
         try:
-            messages = get_recent_messages(10)
+            messages = get_recent_messages(25)
         except Exception as e:
             print(f"[CMD] Failed to fetch messages: {e}")
             traceback.print_exc()
@@ -435,17 +449,20 @@ class Monitor:
             self.processed.add(msg_id)
             print(f"[CMD] >>> Executing: '{cmd}' (msg {msg_id})")
 
-            # Execute via RCON
-            try:
-                result = self.rcon.command(cmd)
-                if result is not None:
-                    result = re.sub(r"§.", "", result)
-                else:
-                    result = "(no response)"
-            except Exception as e:
-                result = f"Error: {e}"
-                self.rcon_ok = False  # Mark RCON as down
-                print(f"[CMD] RCON error, marking as disconnected")
+            if cmd.startswith(MONITOR_PREFIX):
+                result = self.handle_monitor_command(cmd[len(MONITOR_PREFIX):].strip())
+            else:
+                # Execute via RCON
+                try:
+                    result = self.rcon.command(cmd)
+                    if result is not None:
+                        result = re.sub(r"§.", "", result)
+                    else:
+                        result = "(no response)"
+                except Exception as e:
+                    result = f"Error: {e}"
+                    self.rcon_ok = False  # Mark RCON as down
+                    print(f"[CMD] RCON error, marking as disconnected")
 
             print(f"[CMD] <<< Result: {result}")
 
@@ -463,12 +480,116 @@ class Monitor:
             except Exception as e:
                 print(f"[CMD] Failed to react: {e}")
 
+    def handle_monitor_command(self, payload):
+        """Handle monitor-only commands that should not go to Minecraft RCON."""
+        parts = payload.split()
+        if not parts:
+            return "Empty monitor command"
+
+        action = parts[0].lower()
+        args = {}
+        for part in parts[1:]:
+            if "=" in part:
+                key, value = part.split("=", 1)
+                args[key.lower()] = value
+
+        if action == "pregen":
+            try:
+                radius = int(args.get("radius", DEFAULT_PREGEN_RADIUS))
+                hours = float(args.get("hours", DEFAULT_PREGEN_HOURS))
+            except ValueError:
+                return "Invalid pregen radius or hours"
+            return self.start_pregen(radius, hours)
+
+        return f"Unknown monitor command: {action}"
+
+    def start_pregen(self, radius, hours):
+        radius = max(100, min(int(radius), 10000))
+        hours = max(0.5, min(float(hours), MAX_PREGEN_HOURS))
+
+        commands = [
+            "chunky world world",
+            "chunky spawn",
+            f"chunky radius {radius}",
+            "chunky start",
+        ]
+        results = []
+        for cmd in commands:
+            resp = self.rcon.command(cmd)
+            clean = re.sub(r"§.", "", resp) if resp else "(no response)"
+            results.append(f"> {cmd}\n{clean}")
+            print(f"[PREGEN] {cmd}: {clean}")
+
+        self.pregen = True
+        self.pregen_complete = False
+        self.pregen_radius = radius
+        self.pregen_until = time.time() + (hours * 3600)
+        self.empty_since = None
+        self.warned = False
+
+        send_embed(
+            "🗺️ AFK Pregen Started",
+            "Chunky is generating the world. Empty-server shutdown is paused until pregen ends.",
+            color=0x3498db,
+            fields=[
+                ("📏 Radius", f"{radius} blocks", True),
+                ("⏱️ Duration", f"{hours:g} hours", True),
+                ("💾 Saves", "Hourly + on stop", True),
+            ],
+        )
+        return "\n".join(results)
+
+    def finish_pregen(self, reason):
+        """Pause Chunky, save, then stop if empty or return to normal mode."""
+        print(f"[PREGEN] Finishing: {reason}")
+        if self.rcon_ok:
+            pause_resp = self.rcon.command("chunky pause")
+            print(f"[PREGEN] chunky pause: {pause_resp}")
+            save_resp = self.rcon.command("save-all")
+            print(f"[PREGEN] save-all: {save_resp}")
+            time.sleep(5)
+
+        self.pregen = False
+        self.pregen_until = None
+        count, _ = self.rcon_player_count()
+
+        if count == 0:
+            send_embed(
+                "🗺️ Pregen Finished",
+                f"{reason}\nSaving world and shutting down.",
+                color=0xe67e22,
+            )
+            return True
+
+        send_embed(
+            "🗺️ Pregen Finished",
+            f"{reason}\nPlayers are online, so the server will stay up with normal empty shutdown.",
+            color=0x2ecc71,
+        )
+        self.empty_since = None
+        self.warned = False
+        return False
+
+    def pregen_check(self):
+        if not self.pregen:
+            return False
+        if self.pregen_complete:
+            return self.finish_pregen("Chunky finished generating the selected radius.")
+        if self.pregen_until and time.time() >= self.pregen_until:
+            return self.finish_pregen("Pregen time limit reached. Chunky was paused.")
+        return False
+
     def shutdown_check(self):
         """Check auto-shutdown conditions."""
         now = time.time()
 
         # Use RCON for accurate count
         count, _ = self.rcon_player_count()
+
+        if self.pregen:
+            self.empty_since = None
+            self.warned = False
+            return False
 
         if count == 0:
             if self.empty_since is None:
@@ -562,6 +683,8 @@ class Monitor:
                 self.process_events()
                 self.check_commands()
 
+                if self.pregen_check():
+                    break
                 if self.shutdown_check():
                     break
                 if self.runtime_check():

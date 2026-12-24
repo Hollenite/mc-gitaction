@@ -461,6 +461,68 @@ async def say_ingame(interaction: discord.Interaction, message: str):
         await interaction.followup.send(embed=embed)
 
 
+@bot.tree.command(name="pregen", description="🗺️ AFK Chunky pregen; stays up with no players")
+@app_commands.describe(
+    radius="Chunky radius in blocks (default 2000)",
+    hours="How long to keep generating (default 3, max 5)",
+)
+async def pregen_world(interaction: discord.Interaction, radius: int = 2000, hours: float = 3.0):
+    await interaction.response.defer()
+
+    radius = max(100, min(radius, 10000))
+    hours = max(0.5, min(hours, 5.0))
+
+    status = await get_workflow_status()
+    if status["running"]:
+        shutting_down = await is_shutting_down()
+        if shutting_down:
+            embed = make_embed(
+                "⏳ Server is Closing",
+                "The server is currently shutting down and saving the world.\n\n"
+                "Please wait a moment and try `/pregen` again once it's fully stopped.",
+                color=0xe67e22,
+            )
+            await interaction.followup.send(embed=embed)
+            return
+    else:
+        success = await trigger_workflow()
+        if not success:
+            embed = make_embed(
+                "❌ Failed to Start",
+                "Could not trigger the server workflow for pregen.\n"
+                "Check GitHub Actions permissions or try again.",
+                color=0xe74c3c,
+            )
+            await interaction.followup.send(embed=embed)
+            return
+
+    channel = bot.get_channel(CHANNEL_ID)
+    if not channel:
+        embed = make_embed(
+            "❌ Error",
+            "Could not find the server channel.",
+            color=0xe74c3c,
+        )
+        await interaction.followup.send(embed=embed)
+        return
+
+    await channel.send(f"{CMD_PREFIX}MONITOR::pregen radius={radius} hours={hours}")
+    started_now = not status["running"]
+    embed = make_embed(
+        "🗺️ AFK Pregen Queued",
+        "Chunky will generate the world with nobody online.\n"
+        "Empty-server shutdown is paused until the pregen window ends.",
+        color=0x3498db,
+        fields=[
+            ("📏 Radius", f"{radius} blocks", True),
+            ("⏱️ Duration", f"{hours:g} hours", True),
+            ("🚀 Server", "Starting now (~2-3 min)" if started_now else "Already running", True),
+            ("💾 World", "Saved hourly and when pregen ends", False),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+
+
 @bot.tree.command(name="help", description="❓ Show all commands")
 async def help_cmd(interaction: discord.Interaction):
     embed = make_embed(
@@ -475,6 +537,7 @@ async def help_cmd(interaction: discord.Interaction):
             ("🌐 /ip", "Get the server IP address", False),
             ("🔧 /cmd", "Run a console command (e.g., `/cmd give Steve diamond 64`)", False),
             ("📢 /say", "Broadcast a message to in-game players", False),
+            ("🗺️ /pregen", "AFK Chunky pregen (default radius 2000, 3 hours)", False),
             ("❓ /help", "Show this help message", False),
         ]
     )
