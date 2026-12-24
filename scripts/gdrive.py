@@ -7,8 +7,9 @@ Files on Drive:
 
 Save flow:
   1. Verify new tar locally (gzip integrity check)
-  2. Upload new tar → UPDATE world_backup.tar.gz (staging)
-  3. Swap names: world.tar.gz ↔ world_backup.tar.gz
+  2. If both Drive files are missing, CREATE world.tar.gz and world_backup.tar.gz
+  3. Otherwise upload new tar → UPDATE world_backup.tar.gz (staging)
+  4. Swap names: world.tar.gz ↔ world_backup.tar.gz
   Result: new data is now "world.tar.gz", old data is now "world_backup.tar.gz"
 
 Load flow:
@@ -72,6 +73,25 @@ def download_file(service, file_id, dest):
             if status:
                 print(f"  Download: {int(status.progress() * 100)}%")
     print(f"  Downloaded to {dest}")
+
+
+def create_file(service, folder_id, name, src):
+    """Create a new file in the folder. Used when Drive has no world yet."""
+    media = MediaFileUpload(src, mimetype='application/gzip',
+                            resumable=True, chunksize=50*1024*1024)
+    request = service.files().create(
+        body={"name": name, "parents": [folder_id]},
+        media_body=media,
+        supportsAllDrives=True,
+        fields="id, name",
+    )
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            print(f"  Create {name}: {int(status.progress() * 100)}%")
+    print(f"  Created {name} (ID: {response.get('id', '?')})")
+    return response
 
 
 def upload_file(service, file_id, src):
@@ -163,15 +183,23 @@ def cmd_upload(folder_id, src):
     primary = find_file(service, folder_id, PRIMARY)
     backup  = find_file(service, folder_id, BACKUP)
 
+    if not primary and not backup:
+        print("[GDRIVE] Empty Drive folder. Creating both world files...")
+        create_file(service, folder_id, PRIMARY, src)
+        create_file(service, folder_id, BACKUP, src)
+        print("[GDRIVE] ✅ First save complete!")
+        print(f"  {PRIMARY} = latest save")
+        print(f"  {BACKUP}  = previous save")
+        return True
+
     if not primary or not backup:
-        # Fallback: if only one file exists, just update it directly
-        target = primary or backup
-        if target:
-            print(f"[GDRIVE] Only one file found ({target['name']}). Updating directly.")
-            upload_file(service, target['id'], src)
-            return True
-        print("[GDRIVE] No files found on Drive!")
-        return False
+        missing_name = BACKUP if primary else PRIMARY
+        existing = primary or backup
+        print(f"[GDRIVE] Missing {missing_name}. Creating it and updating {existing['name']}.")
+        create_file(service, folder_id, missing_name, src)
+        upload_file(service, existing['id'], src)
+        print("[GDRIVE] ✅ Save complete! Both files now hold the latest world.")
+        return True
 
     # Step 3: Upload new tar → backup slot (staging)
     print(f"[GDRIVE] Uploading to staging ({BACKUP})...")
