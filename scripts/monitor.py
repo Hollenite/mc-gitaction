@@ -14,6 +14,7 @@ import socket
 import subprocess
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import quote as urlquote
 from urllib.error import URLError, HTTPError
@@ -35,6 +36,10 @@ MONITOR_PREFIX = "MONITOR::"
 DEFAULT_PREGEN_RADIUS = 2000
 DEFAULT_PREGEN_HOURS = 3.0
 MAX_PREGEN_HOURS = 5.0
+CHUNKY_TASK_DIRS = (
+    Path("server-run/plugins/Chunky/tasks"),
+    Path("server-run/plugins/chunky/tasks"),
+)
 
 
 # ─── RCON Client ───────────────────────────────────────────
@@ -504,22 +509,111 @@ class Monitor:
 
         return f"Unknown monitor command: {action}"
 
+    def _chunky_cmd(self, cmd, results):
+        resp = self.rcon.command(cmd)
+        clean = re.sub(r"§.", "", resp) if resp else "(no response)"
+        results.append(f"> {cmd}\n{clean}")
+        print(f"[PREGEN] {cmd}: {clean}")
+        return clean
+
+    def _chunky_text(self, text):
+        return (text or "").lower()
+
+    def _chunky_running(self, text):
+        lower = self._chunky_text(text)
+        if "no tasks running" in lower:
+            return False
+        return "task running" in lower or "processed:" in lower
+
+    def _chunky_needs_confirm(self, text):
+        lower = self._chunky_text(text)
+        return "chunky confirm" in lower or "already started for this world" in lower
+
+    def _saved_chunky_task(self):
+        """Return the paused overworld task, if Chunky saved one that can continue."""
+        for task_dir in CHUNKY_TASK_DIRS:
+            if not task_dir.is_dir():
+                continue
+            for path in sorted(task_dir.glob("*.properties")):
+                props = {}
+                try:
+                    for line in path.read_text(errors="replace").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        key, value = line.split("=", 1)
+                        props[key.strip()] = value.strip()
+                except OSError as e:
+                    print(f"[PREGEN] Could not read {path}: {e}")
+                    continue
+
+                cancelled = props.get("cancelled", "false").lower() == "true"
+                world = props.get("world", path.stem)
+                if cancelled:
+                    continue
+                if world in ("world", "minecraft:overworld") or "overworld" in world or path.stem in ("world", "minecraft_overworld"):
+                    try:
+                        radius = float(props.get("radius", "0"))
+                    except ValueError:
+                        radius = 0.0
+                    return {"path": str(path), "world": world, "radius": radius}
+        return None
+
+    def _verify_chunky_running(self, results):
+        progress = self._chunky_cmd("chunky progress", results)
+        return self._chunky_running(progress)
+
     def start_pregen(self, radius, hours):
         radius = max(100, min(int(radius), 10000))
         hours = max(0.5, min(float(hours), MAX_PREGEN_HOURS))
-
-        commands = [
-            "chunky world world",
-            "chunky spawn",
-            f"chunky radius {radius}",
-            "chunky start",
-        ]
         results = []
-        for cmd in commands:
-            resp = self.rcon.command(cmd)
-            clean = re.sub(r"§.", "", resp) if resp else "(no response)"
-            results.append(f"> {cmd}\n{clean}")
-            print(f"[PREGEN] {cmd}: {clean}")
+        mode = "start"
+
+        progress = self._chunky_cmd("chunky progress", results)
+        saved = self._saved_chunky_task()
+
+        if self._chunky_running(progress):
+            mode = "already-running"
+        elif saved and radius <= saved["radius"]:
+            mode = "continue"
+            cont = self._chunky_cmd("chunky continue", results)
+            if "no tasks to continue" in self._chunky_text(cont):
+                saved = None
+        elif saved and radius > saved["radius"]:
+            mode = "expand"
+            self._chunky_cmd("chunky world world", results)
+            self._chunky_cmd("chunky spawn", results)
+            self._chunky_cmd(f"chunky radius {radius}", results)
+            start = self._chunky_cmd("chunky start", results)
+            if self._chunky_needs_confirm(start):
+                self._chunky_cmd("chunky confirm", results)
+
+        if mode == "start" or (saved is None and mode == "continue"):
+            mode = "start"
+            self._chunky_cmd("chunky world world", results)
+            self._chunky_cmd("chunky spawn", results)
+            self._chunky_cmd(f"chunky radius {radius}", results)
+            start = self._chunky_cmd("chunky start", results)
+            if self._chunky_needs_confirm(start):
+                # A saved task exists that progress/files missed. Continue it
+                # unless this request is expanding the radius.
+                if saved and radius > saved["radius"]:
+                    self._chunky_cmd("chunky confirm", results)
+                else:
+                    self._chunky_cmd("chunky continue", results)
+
+        time.sleep(1)
+        running = self._verify_chunky_running(results)
+        if not running:
+            time.sleep(2)
+            running = self._verify_chunky_running(results)
+        if not running:
+            send_embed(
+                "❌ Pregen Did Not Start",
+                "Chunky did not start or continue generation. The server will keep the normal empty shutdown.",
+                color=0xe74c3c,
+            )
+            return "\n".join(results)
 
         self.pregen = True
         self.pregen_complete = False
@@ -528,9 +622,16 @@ class Monitor:
         self.empty_since = None
         self.warned = False
 
+        mode_text = {
+            "already-running": "Chunky was already generating.",
+            "continue": "Continuing the saved Chunky task. Already generated chunks are skipped.",
+            "expand": "Expanding the saved Chunky radius. Already generated chunks are skipped.",
+            "start": "Chunky is generating the world. Already generated chunks are skipped.",
+        }[mode]
+
         send_embed(
             "🗺️ AFK Pregen Started",
-            "Chunky is generating the world. Empty-server shutdown is paused until pregen ends.",
+            f"{mode_text} Empty-server shutdown is paused until pregen ends.",
             color=0x3498db,
             fields=[
                 ("📏 Radius", f"{radius} blocks", True),

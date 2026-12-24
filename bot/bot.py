@@ -461,7 +461,7 @@ async def say_ingame(interaction: discord.Interaction, message: str):
         await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="pregen", description="🗺️ AFK Chunky pregen; stays up with no players")
+@bot.tree.command(name="pregen", description="🗺️ AFK Chunky pregen; continues unfinished work and skips existing chunks")
 @app_commands.describe(
     radius="Chunky radius in blocks (default 2000)",
     hours="How long to keep generating (default 3, max 5)",
@@ -510,7 +510,8 @@ async def pregen_world(interaction: discord.Interaction, radius: int = 2000, hou
     started_now = not status["running"]
     embed = make_embed(
         "🗺️ AFK Pregen Queued",
-        "Chunky will generate the world with nobody online.\n"
+        "Chunky will generate missing chunks with nobody online.\n"
+        "A later `/pregen` continues unfinished work and skips chunks that already exist.\n"
         "Empty-server shutdown is paused until the pregen window ends.",
         color=0x3498db,
         fields=[
@@ -537,7 +538,7 @@ async def help_cmd(interaction: discord.Interaction):
             ("🌐 /ip", "Get the server IP address", False),
             ("🔧 /cmd", "Run a console command (e.g., `/cmd give Steve diamond 64`)", False),
             ("📢 /say", "Broadcast a message to in-game players", False),
-            ("🗺️ /pregen", "AFK Chunky pregen (default radius 2000, 3 hours)", False),
+            ("🗺️ /pregen", "AFK Chunky pregen. Later runs continue and skip existing chunks (default radius 2000, 3 hours)", False),
             ("❓ /help", "Show this help message", False),
         ]
     )
